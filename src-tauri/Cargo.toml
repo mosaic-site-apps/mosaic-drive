@@ -37,4 +37,6 @@ tauri-plugin-dialog = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 urlencoding = "2"
 dirs = "5"
+notify = "6"
+notify-debouncer-mini = "0.4"
 

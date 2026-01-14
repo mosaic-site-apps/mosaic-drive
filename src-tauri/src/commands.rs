@@ -3,7 +3,8 @@ use tokio::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use crate::s3_client::S3Client;
-use crate::cache::{self, CachedFileObject, ListResult, CacheStatus};
+use crate::cache::{self, CachedFileObject, ListResult, CacheStatus, SyncFolder};
+use crate::sync::SyncEngine;
 use keyring::Entry;
 use serde::Serialize;
 use aws_sdk_s3::presigning::PresigningConfig;
@@ -45,6 +46,7 @@ fn validate_s3_key(key: &str) -> Result<(), String> {
 pub struct AppState {
     pub client: Mutex<Option<S3Client>>,
     pub cancel_upload: AtomicBool,
+    pub sync_engine: SyncEngine,
 }
 
 #[derive(Clone, Serialize)]
@@ -1836,4 +1838,179 @@ pub async fn get_presigned_url(
         .map_err(|e| e.to_string())?;
 
     Ok(presigned_request.uri().to_string())
+}
+
+// ============================================================================
+// Sync Folder Commands
+// ============================================================================
+
+#[tauri::command]
+pub async fn get_sync_folders() -> Result<Vec<SyncFolder>, String> {
+    cache::get_sync_folders()
+}
+
+#[tauri::command]
+pub async fn add_sync_folder(
+    local_path: String,
+    folder_name: String,
+    app: AppHandle,
+    state: State<'_, AppState>
+) -> Result<SyncFolder, String> {
+    // Validate the local path exists
+    let path = std::path::Path::new(&local_path);
+    if !path.exists() {
+        return Err("Folder does not exist".to_string());
+    }
+    if !path.is_dir() {
+        return Err("Path is not a folder".to_string());
+    }
+
+    // Security: Validate path is within user's home directory
+    let canonical_path = path.canonicalize()
+        .map_err(|e| format!("Invalid path: {}", e))?;
+
+    if let Some(home_dir) = dirs::home_dir() {
+        if !canonical_path.starts_with(&home_dir) {
+            return Err("Access denied: folder outside home directory".to_string());
+        }
+    }
+
+    // Validate folder name (will be used in S3 key)
+    let folder_name = folder_name.trim();
+    if folder_name.is_empty() {
+        return Err("Folder name cannot be empty".to_string());
+    }
+    if folder_name.contains('/') || folder_name.contains('\\') {
+        return Err("Folder name cannot contain path separators".to_string());
+    }
+
+    // Add to database
+    let id = cache::add_sync_folder(&local_path, folder_name)?;
+
+    // Get the created folder
+    let folder = cache::get_sync_folder(id)?
+        .ok_or_else(|| "Failed to retrieve created sync folder".to_string())?;
+
+    // Add to watcher if sync engine is active
+    state.sync_engine.add_folder(&folder).await?;
+
+    // Get S3 client to perform initial sync
+    let client = {
+        let guard = state.client.lock().await;
+        guard.as_ref().cloned()
+    };
+
+    if let Some(client) = client {
+        // Perform initial sync in background
+        let folder_clone = folder.clone();
+        let sync_engine = &state.sync_engine;
+
+        sync_engine.initial_sync(&folder_clone, &client, &app).await?;
+    }
+
+    Ok(folder)
+}
+
+#[tauri::command]
+pub async fn remove_sync_folder(
+    folder_id: i64,
+    state: State<'_, AppState>
+) -> Result<(), String> {
+    // Get folder info first
+    let folder = cache::get_sync_folder(folder_id)?
+        .ok_or_else(|| "Sync folder not found".to_string())?;
+
+    // Remove from watcher
+    state.sync_engine.remove_folder(folder_id, &folder.local_path).await?;
+
+    // Remove from database (cascades to file states)
+    cache::remove_sync_folder(folder_id)?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_folder_now(
+    folder_id: i64,
+    app: AppHandle,
+    state: State<'_, AppState>
+) -> Result<(), String> {
+    // Get folder info
+    let folder = cache::get_sync_folder(folder_id)?
+        .ok_or_else(|| "Sync folder not found".to_string())?;
+
+    // Get S3 client
+    let client = {
+        let guard = state.client.lock().await;
+        guard.as_ref().cloned()
+    };
+
+    let client = client.ok_or("Not connected")?;
+
+    // Perform sync
+    state.sync_engine.initial_sync(&folder, &client, &app).await?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pause_sync(folder_id: i64) -> Result<(), String> {
+    cache::set_sync_folder_enabled(folder_id, false)
+}
+
+#[tauri::command]
+pub async fn resume_sync(
+    folder_id: i64,
+    _app: AppHandle,
+    state: State<'_, AppState>
+) -> Result<(), String> {
+    cache::set_sync_folder_enabled(folder_id, true)?;
+
+    // Re-add to watcher
+    let folder = cache::get_sync_folder(folder_id)?
+        .ok_or_else(|| "Sync folder not found".to_string())?;
+
+    state.sync_engine.add_folder(&folder).await?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn start_sync_engine(
+    bucket: String,
+    app: AppHandle,
+    state: State<'_, AppState>
+) -> Result<(), String> {
+    // Set the bucket for sync operations
+    state.sync_engine.set_bucket(bucket).await;
+
+    // Start watching all enabled folders
+    state.sync_engine.start_watching(app).await?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn stop_sync_engine(
+    state: State<'_, AppState>
+) -> Result<(), String> {
+    state.sync_engine.stop_watching().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn process_sync_queue(
+    app: AppHandle,
+    state: State<'_, AppState>
+) -> Result<(), String> {
+    let client = {
+        let guard = state.client.lock().await;
+        guard.as_ref().cloned()
+    };
+
+    let client = client.ok_or("Not connected")?;
+
+    state.sync_engine.process_queue(&client, &app).await?;
+
+    Ok(())
 }

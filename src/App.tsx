@@ -113,6 +113,14 @@ function App() {
     setIsConnected(true);
   };
 
+  const handleSignOut = () => {
+    // Clear localStorage credentials
+    localStorage.removeItem(CREDENTIALS_KEY);
+    // Reset state to show auth screen
+    setIsConnected(false);
+    setInitialBucket(null);
+  };
+
   // Show loading spinner while checking for saved credentials
   if (isLoading) {
     return (
@@ -128,7 +136,7 @@ function App() {
   return (
     <div className="text-white selection:bg-blue-500/30">
       {isConnected ? (
-        <FileBrowser initialBucket={initialBucket || "demo-bucket"} />
+        <FileBrowser initialBucket={initialBucket || "demo-bucket"} onSignOut={handleSignOut} />
       ) : (
         <AuthScreen onConnect={handleConnect} />
       )}

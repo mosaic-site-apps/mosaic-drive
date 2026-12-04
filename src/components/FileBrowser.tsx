@@ -29,7 +29,8 @@ import {
     Trash,
     List,
     Columns,
-    FileText
+    FileText,
+    LogOut
 } from "lucide-react";
 
 interface FileObject {
@@ -92,6 +93,7 @@ const RETRY_DELAY_MS = 2000; // 2 seconds base delay
 
 interface FileBrowserProps {
     initialBucket: string;
+    onSignOut?: () => void;
 }
 
 // Column View Component for Finder-style multi-column navigation
@@ -432,7 +434,7 @@ function ColumnView({ bucket, initialPath, isTrashView, isDragOver, onNavigate, 
     );
 }
 
-export function FileBrowser({ initialBucket }: FileBrowserProps) {
+export function FileBrowser({ initialBucket, onSignOut }: FileBrowserProps) {
     const [rootFolders, setRootFolders] = useState<string[]>([]);
     const [currentPath, setCurrentPath] = useState<string>("");
     const [files, setFiles] = useState<FileObject[]>([]);
@@ -584,6 +586,10 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
     type SortOrder = 'asc' | 'desc';
     const [sortField, setSortField] = useState<SortField>('name');
     const [sortOrder, setSortOrder] = useState<SortOrder>('asc');
+
+    // Sign Out State
+    const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
+    const [signingOut, setSigningOut] = useState(false);
 
     const handleSort = (field: SortField) => {
         if (sortField === field) {
@@ -1444,6 +1450,36 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
         loadFiles(initialBucket, "");
     };
 
+    const handleSignOut = async () => {
+        const activeUploads = uploadQueue.filter(q => q.status === 'uploading' || q.status === 'pending');
+        
+        if (activeUploads.length > 0) {
+            setShowSignOutConfirm(true);
+            return;
+        }
+        
+        await performSignOut();
+    };
+
+    const performSignOut = async () => {
+        setSigningOut(true);
+        try {
+            await invoke("sign_out", { accessKey: initialBucket });
+            
+            localStorage.removeItem(UPLOAD_QUEUE_STORAGE_KEY);
+            
+            if (onSignOut) {
+                onSignOut();
+            }
+        } catch (err: any) {
+            console.error("Sign out failed:", err);
+            setError("Failed to sign out: " + err.toString());
+        } finally {
+            setSigningOut(false);
+            setShowSignOutConfirm(false);
+        }
+    };
+
     const formatSize = (bytes: number) => {
         if (bytes === 0) return "--";
         const k = 1024;
@@ -1700,9 +1736,27 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
                     </button>
                 </div>
 
-                {/* Connection Status */}
-                <div className="p-4 border-t border-gray-200 bg-gray-50/50 text-xs text-gray-400">
-                    Connected to <span className="font-semibold text-gray-600">{initialBucket}</span>
+                {/* Connection Status & Sign Out */}
+                <div className="p-4 border-t border-gray-200 bg-gray-50/50">
+                    <div className="flex items-center justify-between">
+                        <div className="text-xs text-gray-400">
+                            Connected to <span className="font-semibold text-gray-600">{initialBucket}</span>
+                        </div>
+                        {onSignOut && (
+                            <button
+                                onClick={handleSignOut}
+                                disabled={signingOut}
+                                className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                title="Sign out"
+                            >
+                                {signingOut ? (
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                ) : (
+                                    <LogOut className="w-4 h-4" />
+                                )}
+                            </button>
+                        )}
+                    </div>
                 </div>
             </div>
 
@@ -2678,6 +2732,56 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
                                 className="px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-100 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                                 Cancel
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Sign Out Confirmation Dialog */}
+            {showSignOutConfirm && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center">
+                    <div
+                        className="absolute inset-0 bg-black/20 backdrop-blur-sm"
+                        onClick={() => !signingOut && setShowSignOutConfirm(false)}
+                    />
+                    <div className="relative bg-white rounded-xl shadow-2xl p-6 w-96">
+                        <div className="flex items-center gap-3 mb-4">
+                            <div className="p-2 bg-orange-100 rounded-full">
+                                <Upload className="w-5 h-5 text-orange-600" />
+                            </div>
+                            <h3 className="text-lg font-semibold text-gray-900">Uploads in Progress</h3>
+                        </div>
+                        <p className="text-sm text-gray-600 mb-2">
+                            You have {uploadQueue.filter(q => q.status === 'uploading' || q.status === 'pending').length} upload{uploadQueue.filter(q => q.status === 'uploading' || q.status === 'pending').length !== 1 ? 's' : ''} in progress.
+                        </p>
+                        <p className="text-sm text-gray-500 mb-6">
+                            Signing out will cancel these uploads and clear your saved credentials. Are you sure?
+                        </p>
+                        <div className="flex justify-end gap-2">
+                            <button
+                                onClick={() => setShowSignOutConfirm(false)}
+                                disabled={signingOut}
+                                className="px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-100 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                onClick={performSignOut}
+                                disabled={signingOut}
+                                className="px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+                            >
+                                {signingOut ? (
+                                    <>
+                                        <Loader2 className="w-4 h-4 animate-spin" />
+                                        Signing out...
+                                    </>
+                                ) : (
+                                    <>
+                                        <LogOut className="w-4 h-4" />
+                                        Sign out anyway
+                                    </>
+                                )}
                             </button>
                         </div>
                     </div>

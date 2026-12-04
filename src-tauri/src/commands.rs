@@ -1837,3 +1837,21 @@ pub async fn get_presigned_url(
 
     Ok(presigned_request.uri().to_string())
 }
+
+/// Search for files and folders across the entire bucket using the local cache.
+/// Returns matches where the file/folder name contains the query string.
+#[tauri::command]
+pub async fn search_bucket(
+    bucket: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<cache::SearchResult>, String> {
+    validate_bucket_name(&bucket)?;
+
+    if query.trim().is_empty() {
+        return Ok(vec![]);
+    }
+
+    let max_results = limit.unwrap_or(50).min(100);
+    cache::search_bucket_cache(&bucket, &query, max_results)
+}

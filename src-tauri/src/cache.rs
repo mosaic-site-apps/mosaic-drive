@@ -237,3 +237,156 @@ pub fn cleanup_old_cache(max_age_seconds: i64) -> Result<u64, String> {
 
     Ok(deleted)
 }
+
+#[derive(Clone, Serialize, Debug)]
+pub struct SearchResult {
+    pub key: String,
+    pub size: i64,
+    pub last_modified: String,
+    pub is_dir: bool,
+    pub parent_path: String,
+    pub name: String,
+}
+
+/// Search cached files across the entire bucket by filename.
+/// Matches file/folder names containing the query string (case-insensitive).
+/// Results are limited and sorted by relevance (exact match > prefix > contains).
+pub fn search_bucket_cache(
+    bucket: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchResult>, String> {
+    if query.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let conn = get_db()?;
+    let query_lower = query.to_lowercase();
+
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT key, size, last_modified, is_dir
+        FROM file_cache
+        WHERE bucket = ?
+        ORDER BY key ASC
+        "#
+    ).map_err(|e| e.to_string())?;
+
+    let rows = stmt.query_map(params![bucket], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)? != 0,
+        ))
+    }).map_err(|e| e.to_string())?;
+
+    let mut results: Vec<(SearchResult, u8)> = Vec::new();
+
+    for row in rows {
+        let (key, size, last_modified, is_dir) = row.map_err(|e| e.to_string())?;
+        
+        let (name, parent_path) = extract_name_and_parent(&key);
+        let name_lower = name.to_lowercase();
+
+        if !name_lower.contains(&query_lower) {
+            continue;
+        }
+
+        let relevance = if name_lower == query_lower {
+            0 // Exact match
+        } else if name_lower.starts_with(&query_lower) {
+            1 // Prefix match
+        } else {
+            2 // Contains match
+        };
+
+        results.push((
+            SearchResult {
+                key,
+                size,
+                last_modified: last_modified.unwrap_or_default(),
+                is_dir,
+                parent_path,
+                name,
+            },
+            relevance,
+        ));
+    }
+
+    results.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.0.name.len().cmp(&b.0.name.len()))
+            .then_with(|| a.0.key.cmp(&b.0.key))
+    });
+
+    Ok(results.into_iter().take(limit).map(|(r, _)| r).collect())
+}
+
+fn extract_name_and_parent(key: &str) -> (String, String) {
+    let trimmed = key.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(pos) => {
+            let name = &trimmed[pos + 1..];
+            let parent = format!("{}/", &trimmed[..pos]);
+            (name.to_string(), parent)
+        }
+        None => (trimmed.to_string(), String::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_name_and_parent() {
+        assert_eq!(
+            extract_name_and_parent("Documents/Projects/file.txt"),
+            ("file.txt".to_string(), "Documents/Projects/".to_string())
+        );
+        assert_eq!(
+            extract_name_and_parent("Documents/Projects/"),
+            ("Projects".to_string(), "Documents/".to_string())
+        );
+        assert_eq!(
+            extract_name_and_parent("file.txt"),
+            ("file.txt".to_string(), String::new())
+        );
+        assert_eq!(
+            extract_name_and_parent("Documents/"),
+            ("Documents".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn test_search_relevance_ordering() {
+        let mut results = vec![
+            (SearchResult {
+                key: "a/contains_test.txt".to_string(),
+                size: 0, last_modified: String::new(), is_dir: false,
+                parent_path: "a/".to_string(), name: "contains_test.txt".to_string(),
+            }, 2u8),
+            (SearchResult {
+                key: "b/test.txt".to_string(),
+                size: 0, last_modified: String::new(), is_dir: false,
+                parent_path: "b/".to_string(), name: "test.txt".to_string(),
+            }, 0u8),
+            (SearchResult {
+                key: "c/testing.txt".to_string(),
+                size: 0, last_modified: String::new(), is_dir: false,
+                parent_path: "c/".to_string(), name: "testing.txt".to_string(),
+            }, 1u8),
+        ];
+
+        results.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.0.name.len().cmp(&b.0.name.len()))
+                .then_with(|| a.0.key.cmp(&b.0.key))
+        });
+
+        assert_eq!(results[0].0.name, "test.txt"); // Exact match first
+        assert_eq!(results[1].0.name, "testing.txt"); // Prefix match second
+        assert_eq!(results[2].0.name, "contains_test.txt"); // Contains match last
+    }
+}

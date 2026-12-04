@@ -61,7 +61,8 @@ pub fn run() {
             commands::move_files,
             commands::rename_object,
             commands::get_storage_stats,
-            commands::get_presigned_url
+            commands::get_presigned_url,
+            commands::search_bucket
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

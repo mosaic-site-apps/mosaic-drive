@@ -29,7 +29,8 @@ import {
     Trash,
     List,
     Columns,
-    FileText
+    FileText,
+    Link
 } from "lucide-react";
 
 interface FileObject {
@@ -2430,6 +2431,31 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
                                                 <Download className="w-4 h-4" />
                                                 {contextMenu.file.is_dir ? "Download as ZIP" : "Download"}
                                             </button>
+                                            {!contextMenu.file.is_dir && (
+                                                <button
+                                                    onClick={async () => {
+                                                        const file = contextMenu.file;
+                                                        setContextMenu(null);
+                                                        if (file) {
+                                                            try {
+                                                                const url = await invoke<string>("get_presigned_url", {
+                                                                    bucket: initialBucket,
+                                                                    key: file.key,
+                                                                });
+                                                                await navigator.clipboard.writeText(url);
+                                                                setSuccessMessage("Share link copied (expires in 15 minutes)");
+                                                                setTimeout(() => setSuccessMessage(null), 3000);
+                                                            } catch (err: any) {
+                                                                setError("Failed to copy share link: " + err.toString());
+                                                            }
+                                                        }
+                                                    }}
+                                                    className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-blue-50 hover:text-blue-600 flex items-center gap-2"
+                                                >
+                                                    <Link className="w-4 h-4" />
+                                                    Copy share link
+                                                </button>
+                                            )}
                                             <button
                                                 onClick={() => {
                                                     if (contextMenu.file) {

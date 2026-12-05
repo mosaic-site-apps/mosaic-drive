@@ -5,9 +5,16 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { AuthScreen } from "./components/AuthScreen";
 import { FileBrowser } from "./components/FileBrowser";
 
-const CREDENTIALS_KEY = 'mosaic-drive-credentials';
+const ACCESS_KEY_STORAGE = 'mosaic-drive-access-key';
+const LEGACY_CREDENTIALS_KEY = 'mosaic-drive-credentials';
 
-interface SavedCredentials {
+interface StoredCredentials {
+  access_key: string;
+  endpoint: string;
+  bucket: string;
+}
+
+interface LegacyCredentials {
   accessKey: string;
   secretKey: string;
   endpoint: string;
@@ -76,22 +83,44 @@ function App() {
   useEffect(() => {
     const tryAutoConnect = async () => {
       try {
-        const saved = localStorage.getItem(CREDENTIALS_KEY);
-        if (saved) {
-          const credentials: SavedCredentials = JSON.parse(saved);
-          // Attempt to reconnect
-          await invoke("connect", {
-            accessKey: credentials.accessKey,
-            secretKey: credentials.secretKey,
-            endpoint: credentials.endpoint
+        // Migration: Check for legacy credentials in localStorage
+        const legacyData = localStorage.getItem(LEGACY_CREDENTIALS_KEY);
+        if (legacyData) {
+          try {
+            const legacy: LegacyCredentials = JSON.parse(legacyData);
+            // Migrate to secure storage (keychain)
+            await invoke("store_credentials_to_keychain", {
+              accessKey: legacy.accessKey,
+              secretKey: legacy.secretKey,
+              endpoint: legacy.endpoint
+            });
+            // Store only the access key in localStorage for reference
+            localStorage.setItem(ACCESS_KEY_STORAGE, legacy.accessKey);
+            // Remove legacy credentials from localStorage (security fix)
+            localStorage.removeItem(LEGACY_CREDENTIALS_KEY);
+            console.log("Migrated credentials from localStorage to keychain");
+          } catch (migrationErr) {
+            console.error("Failed to migrate legacy credentials:", migrationErr);
+            localStorage.removeItem(LEGACY_CREDENTIALS_KEY);
+          }
+        }
+
+        // Try to auto-connect using stored access key
+        const accessKey = localStorage.getItem(ACCESS_KEY_STORAGE);
+        if (accessKey) {
+          // Connect using credentials from secure keychain storage
+          // The secret key never leaves the Rust/keychain layer
+          const storedCreds = await invoke<StoredCredentials>("connect_with_keychain", {
+            accessKey
           });
-          setInitialBucket(credentials.bucket);
+          
+          setInitialBucket(storedCreds.bucket);
           setIsConnected(true);
         }
       } catch (err) {
-        // Failed to auto-connect, clear saved credentials
+        // Failed to auto-connect, clear saved access key
         console.error("Auto-connect failed:", err);
-        localStorage.removeItem(CREDENTIALS_KEY);
+        localStorage.removeItem(ACCESS_KEY_STORAGE);
       } finally {
         setIsLoading(false);
       }
@@ -101,21 +130,20 @@ function App() {
   }, []);
 
   const handleConnect = (bucket: string, credentials?: { accessKey: string; secretKey: string; endpoint: string }) => {
-    // Save credentials for auto-reconnect
+    // Save only the access key for auto-reconnect reference
+    // The actual credentials are securely stored in the OS keychain by the connect command
     if (credentials) {
-      const toSave: SavedCredentials = {
-        ...credentials,
-        bucket
-      };
-      localStorage.setItem(CREDENTIALS_KEY, JSON.stringify(toSave));
+      localStorage.setItem(ACCESS_KEY_STORAGE, credentials.accessKey);
     }
     setInitialBucket(bucket);
     setIsConnected(true);
   };
 
   const handleSignOut = () => {
-    // Clear localStorage credentials
-    localStorage.removeItem(CREDENTIALS_KEY);
+    // Clear the saved access-key reference (secret/endpoint are cleared from
+    // the keychain by the sign_out command) and any un-migrated legacy entry
+    localStorage.removeItem(ACCESS_KEY_STORAGE);
+    localStorage.removeItem(LEGACY_CREDENTIALS_KEY);
     // Reset state to show auth screen
     setIsConnected(false);
     setInitialBucket(null);

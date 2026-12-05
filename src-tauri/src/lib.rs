@@ -73,7 +73,11 @@ pub fn run() {
             commands::resume_sync,
             commands::start_sync_engine,
             commands::stop_sync_engine,
-            commands::process_sync_queue
+            commands::process_sync_queue,
+            commands::get_stored_credentials,
+            commands::store_credentials_to_keychain,
+            commands::clear_stored_credentials,
+            commands::connect_with_keychain
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

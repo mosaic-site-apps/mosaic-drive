@@ -79,7 +79,8 @@ pub fn run() {
             commands::get_stored_credentials,
             commands::store_credentials_to_keychain,
             commands::clear_stored_credentials,
-            commands::connect_with_keychain
+            commands::connect_with_keychain,
+            commands::search_bucket
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

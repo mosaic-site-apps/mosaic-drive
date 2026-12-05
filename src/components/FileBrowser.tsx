@@ -43,6 +43,15 @@ interface FileObject {
     is_dir: boolean;
 }
 
+interface SearchResult {
+    key: string;
+    size: number;
+    last_modified: string;
+    is_dir: boolean;
+    parent_path: string;
+    name: string;
+}
+
 interface UploadProgress {
     filename: string;
     current_file: number;
@@ -607,6 +616,12 @@ export function FileBrowser({ initialBucket, onSignOut }: FileBrowserProps) {
 
     // Search State
     const [searchQuery, setSearchQuery] = useState<string>("");
+    const [bucketSearchResults, setBucketSearchResults] = useState<SearchResult[]>([]);
+    const [bucketSearchLoading, setBucketSearchLoading] = useState(false);
+    const [showSearchDropdown, setShowSearchDropdown] = useState(false);
+    const [highlightedItem, setHighlightedItem] = useState<string | null>(null);
+    const searchInputRef = useRef<HTMLInputElement>(null);
+    const searchDropdownRef = useRef<HTMLDivElement>(null);
 
     // Sort State
     type SortField = 'name' | 'date' | 'size';
@@ -628,6 +643,75 @@ export function FileBrowser({ initialBucket, onSignOut }: FileBrowserProps) {
             setSortOrder(field === 'date' ? 'desc' : 'asc');
         }
     };
+
+    // Debounced bucket-wide search
+    useEffect(() => {
+        if (searchQuery.length < 2) {
+            setBucketSearchResults([]);
+            setShowSearchDropdown(false);
+            return;
+        }
+
+        setBucketSearchLoading(true);
+        setShowSearchDropdown(true);
+
+        const debounceTimer = setTimeout(async () => {
+            try {
+                const results = await invoke<SearchResult[]>("search_bucket", {
+                    bucket: initialBucket,
+                    query: searchQuery,
+                    limit: 50
+                });
+                setBucketSearchResults(results);
+            } catch (err) {
+                console.error("Bucket search failed:", err);
+                setBucketSearchResults([]);
+            } finally {
+                setBucketSearchLoading(false);
+            }
+        }, 300);
+
+        return () => clearTimeout(debounceTimer);
+    }, [searchQuery, initialBucket]);
+
+    // Close search dropdown when clicking outside
+    useEffect(() => {
+        const handleClickOutside = (e: MouseEvent) => {
+            if (
+                searchDropdownRef.current &&
+                !searchDropdownRef.current.contains(e.target as Node) &&
+                searchInputRef.current &&
+                !searchInputRef.current.contains(e.target as Node)
+            ) {
+                setShowSearchDropdown(false);
+            }
+        };
+
+        document.addEventListener("mousedown", handleClickOutside);
+        return () => document.removeEventListener("mousedown", handleClickOutside);
+    }, []);
+
+    // Navigate to a search result and highlight it
+    const navigateToSearchResult = useCallback((result: SearchResult) => {
+        setShowSearchDropdown(false);
+        setSearchQuery("");
+        setIsTrashView(false);
+
+        // Navigate to the parent folder
+        const targetPath = result.parent_path;
+        flushSync(() => {
+            setCurrentPath(targetPath);
+        });
+
+        // Select and highlight the item
+        setSelectedFiles(new Set([result.key]));
+        setHighlightedItem(result.key);
+
+        // Clear highlight after a delay
+        setTimeout(() => {
+            setHighlightedItem(null);
+        }, 2000);
+    }, []);
 
     // Make window resizable when FileBrowser is shown
     useEffect(() => {
@@ -2068,22 +2152,91 @@ export function FileBrowser({ initialBucket, onSignOut }: FileBrowserProps) {
                             </button>
                         </div>
 
-                        <div className="w-64 relative">
-                            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                        <div className="w-72 relative">
+                            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 z-10" />
                             <input
+                                ref={searchInputRef}
                                 type="text"
-                                placeholder="Search files..."
+                                placeholder="Search entire bucket..."
                                 value={searchQuery}
                                 onChange={(e) => setSearchQuery(e.target.value)}
+                                onFocus={() => searchQuery.length >= 2 && setShowSearchDropdown(true)}
+                                onKeyDown={(e) => {
+                                    if (e.key === 'Escape') {
+                                        setShowSearchDropdown(false);
+                                        searchInputRef.current?.blur();
+                                    }
+                                }}
                                 className="w-full pl-9 pr-8 py-1.5 bg-gray-100 border-transparent focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 rounded-md text-sm transition-all outline-none"
                             />
                             {searchQuery && (
                                 <button
-                                    onClick={() => setSearchQuery("")}
-                                    className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                                    onClick={() => {
+                                        setSearchQuery("");
+                                        setShowSearchDropdown(false);
+                                    }}
+                                    className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 z-10"
                                 >
                                     <X className="w-4 h-4" />
                                 </button>
+                            )}
+
+                            {/* Bucket-wide search results dropdown */}
+                            {showSearchDropdown && searchQuery.length >= 2 && (
+                                <div
+                                    ref={searchDropdownRef}
+                                    className="absolute top-full left-0 right-0 mt-1 bg-white rounded-lg shadow-lg border border-gray-200 max-h-96 overflow-y-auto z-50"
+                                >
+                                    <div className="px-3 py-2 bg-gray-50 border-b border-gray-100 text-xs text-gray-500">
+                                        {bucketSearchLoading ? (
+                                            <span className="flex items-center gap-2">
+                                                <Loader2 className="w-3 h-3 animate-spin" />
+                                                Searching...
+                                            </span>
+                                        ) : (
+                                            <span>
+                                                {bucketSearchResults.length === 0
+                                                    ? "No results found"
+                                                    : `${bucketSearchResults.length} result${bucketSearchResults.length !== 1 ? 's' : ''} in cached folders`}
+                                            </span>
+                                        )}
+                                    </div>
+
+                                    {bucketSearchResults.length > 0 && (
+                                        <div className="divide-y divide-gray-50">
+                                            {bucketSearchResults.map((result) => (
+                                                <button
+                                                    key={result.key}
+                                                    onClick={() => navigateToSearchResult(result)}
+                                                    className="w-full px-3 py-2 text-left hover:bg-blue-50 flex items-center gap-2 transition-colors"
+                                                >
+                                                    {result.is_dir ? (
+                                                        <Folder className="w-4 h-4 text-blue-500 flex-shrink-0" />
+                                                    ) : (
+                                                        <FileIcon className="w-4 h-4 text-gray-400 flex-shrink-0" />
+                                                    )}
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="text-sm font-medium text-gray-900 truncate">
+                                                            {result.name}
+                                                        </div>
+                                                        <div className="text-xs text-gray-400 truncate">
+                                                            {result.parent_path || "/"}
+                                                        </div>
+                                                    </div>
+                                                    {!result.is_dir && result.size > 0 && (
+                                                        <span className="text-xs text-gray-400 flex-shrink-0">
+                                                            {formatSize(result.size)}
+                                                        </span>
+                                                    )}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    )}
+
+                                    <div className="px-3 py-2 bg-amber-50 border-t border-amber-100 text-xs text-amber-700">
+                                        Results include folders you've opened; some folders may not be indexed yet.
+                                    </div>
+                                </div>
                             )}
                         </div>
                     </div>
@@ -2496,6 +2649,7 @@ export function FileBrowser({ initialBucket, onSignOut }: FileBrowserProps) {
                                         const isMacBundle = /\.(app|framework|bundle|plugin|kext)$/i.test(fileName);
                                         const displayAsFolder = file.is_dir && !isMacBundle && !isTrashView;
                                         const isSelected = selectedFiles.has(file.key);
+                                        const isHighlighted = highlightedItem === file.key;
 
                                         const isDragTarget = displayAsFolder && dropTargetFolder === file.key;
                                         const isBeingDragged = draggedFiles.includes(file.key);
@@ -2589,7 +2743,8 @@ export function FileBrowser({ initialBucket, onSignOut }: FileBrowserProps) {
                                                     ? "bg-blue-100 hover:bg-blue-150"
                                                     : !isDragTarget && "hover:bg-blue-50/50",
                                                 isDragTarget && "!bg-green-200 ring-2 ring-green-500",
-                                                isBeingDragged && "opacity-50"
+                                                isBeingDragged && "opacity-50",
+                                                isHighlighted && "ring-2 ring-amber-400 bg-amber-50 animate-pulse"
                                             )}
                                         >
                                             <div className="col-span-6 flex items-center gap-2 overflow-hidden">

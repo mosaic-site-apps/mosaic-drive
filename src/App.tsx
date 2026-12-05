@@ -139,6 +139,16 @@ function App() {
     setIsConnected(true);
   };
 
+  const handleSignOut = () => {
+    // Clear the saved access-key reference (secret/endpoint are cleared from
+    // the keychain by the sign_out command) and any un-migrated legacy entry
+    localStorage.removeItem(ACCESS_KEY_STORAGE);
+    localStorage.removeItem(LEGACY_CREDENTIALS_KEY);
+    // Reset state to show auth screen
+    setIsConnected(false);
+    setInitialBucket(null);
+  };
+
   // Show loading spinner while checking for saved credentials
   if (isLoading) {
     return (
@@ -154,7 +164,7 @@ function App() {
   return (
     <div className="text-white selection:bg-blue-500/30">
       {isConnected ? (
-        <FileBrowser initialBucket={initialBucket || "demo-bucket"} />
+        <FileBrowser initialBucket={initialBucket || "demo-bucket"} onSignOut={handleSignOut} />
       ) : (
         <AuthScreen onConnect={handleConnect} />
       )}

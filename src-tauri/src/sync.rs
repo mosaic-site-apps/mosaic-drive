@@ -220,6 +220,15 @@ impl SyncEngine {
         println!("DEBUG: Stopped watching all sync folders");
     }
 
+    /// Stop watching and drop all session state (pending queue, bucket) so
+    /// nothing queued under one account can be uploaded after signing in to another
+    pub async fn reset(&self) {
+        self.stop_watching().await;
+        self.sync_queue.lock().await.clear();
+        self.syncing_folders.lock().await.clear();
+        *self.bucket.lock().await = None;
+    }
+
     /// Add a new folder to watch
     pub async fn add_folder(&self, folder: &SyncFolder) -> Result<(), String> {
         // Add to paths map

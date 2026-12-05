@@ -287,6 +287,69 @@ pub async fn clear_stored_credentials(access_key: String) -> Result<(), String> 
     Ok(())
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SignOutResult {
+    pub cache_entries_cleared: u64,
+    pub keychain_cleared: bool,
+}
+
+#[tauri::command]
+pub async fn sign_out(
+    access_key: String,
+    state: State<'_, AppState>,
+) -> Result<SignOutResult, String> {
+    // 1. Clear the S3 client from state (ends the session)
+    *state.client.lock().await = None;
+
+    // Stop folder sync and drop its pending queue so queued files can't be
+    // uploaded into a different account's bucket after the next sign-in
+    state.sync_engine.reset().await;
+    
+    // Reset cancellation flag
+    state.cancel_upload.store(false, Ordering::SeqCst);
+
+    // 2. Clear credentials from system keychain
+    let mut keychain_cleared = true;
+    
+    // Delete secret key
+    if let Err(e) = Entry::new(KEYRING_SERVICE, &access_key)
+        .and_then(|e| e.delete_credential())
+    {
+        println!("Warning: Failed to delete secret key from keychain: {:?}", e);
+        keychain_cleared = false;
+    }
+    
+    // Delete endpoint
+    let endpoint_key = format!("{}{}", access_key, KEYRING_ENDPOINT_SUFFIX);
+    if let Err(e) = Entry::new(KEYRING_SERVICE, &endpoint_key)
+        .and_then(|e| e.delete_credential())
+    {
+        println!("Warning: Failed to delete endpoint from keychain: {:?}", e);
+        // Don't set keychain_cleared to false for endpoint - it's secondary
+    }
+
+    // 3. Clear the SQLite cache for this bucket only (file listings reveal bucket contents)
+    // Scoped to this connection to support future multi-connection scenarios
+    let cache_entries_cleared = cache::clear_bucket_cache(&access_key).unwrap_or(0);
+    
+    println!("Sign out for '{}': cleared {} cache entries, keychain_cleared={}", 
+             access_key, cache_entries_cleared, keychain_cleared);
+    
+    Ok(SignOutResult {
+        cache_entries_cleared,
+        keychain_cleared,
+    })
+}
+
+#[tauri::command]
+pub async fn has_active_uploads(state: State<'_, AppState>) -> Result<bool, String> {
+    // Check if there's an active S3 client (indicates an active session)
+    // The actual upload tracking is done in the frontend via uploadQueue
+    // This just checks if we have a connected client
+    let guard = state.client.lock().await;
+    Ok(guard.is_some())
+}
+
 #[tauri::command]
 pub async fn connect_with_keychain(
     access_key: String,
@@ -2602,5 +2665,31 @@ mod tests {
             assert!(result.is_ok(), "Should sanitize: {}", input);
             assert_eq!(result.unwrap(), expected, "Unexpected result for: {}", input);
         }
+    }
+
+    // ==================== Sign-out / Keychain Tests ====================
+
+    #[test]
+    fn test_keyring_constants() {
+        assert_eq!(KEYRING_SERVICE, "mosaic-drive");
+        assert_eq!(KEYRING_ENDPOINT_SUFFIX, "_endpoint");
+    }
+
+    #[test]
+    fn test_endpoint_key_format() {
+        let access_key = "testuser";
+        let endpoint_key = format!("{}{}", access_key, KEYRING_ENDPOINT_SUFFIX);
+        assert_eq!(endpoint_key, "testuser_endpoint");
+    }
+
+    #[test]
+    fn test_sign_out_result_serialization() {
+        let result = SignOutResult {
+            cache_entries_cleared: 42,
+            keychain_cleared: true,
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains("42"));
+        assert!(json.contains("true"));
     }
 }

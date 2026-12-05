@@ -45,6 +45,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::connect,
+            commands::sign_out,
+            commands::has_active_uploads,
             commands::list_buckets,
             commands::list_objects,
             commands::list_objects_cached,

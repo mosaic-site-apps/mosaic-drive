@@ -108,11 +108,12 @@ pub fn sanitize_zip_entry_name(name: &str) -> Result<String, String> {
 
 pub fn safe_join_path(base: &std::path::Path, relative: &str) -> Result<std::path::PathBuf, String> {
     let sanitized = sanitize_zip_entry_name(relative)?;
-    let joined = base.join(&sanitized);
-    
-    // Canonicalize base to resolve symlinks
+
+    // Canonicalize base to resolve symlinks, and build the result on it so the
+    // returned path is the one validated below (on macOS /var -> /private/var)
     let canonical_base = base.canonicalize()
         .map_err(|e| format!("Failed to canonicalize base path: {}", e))?;
+    let joined = canonical_base.join(&sanitized);
     
     // For the joined path, we need to handle that the file might not exist yet
     // So we check that the parent is under base and the filename is safe

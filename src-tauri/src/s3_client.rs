@@ -4,6 +4,7 @@ use aws_config::BehaviorVersion;
 use aws_sdk_s3::config::Region;
 use std::time::Duration;
 
+#[derive(Clone)]
 pub struct S3Client {
     pub client: Client,
 }
@@ -43,5 +44,54 @@ impl S3Client {
         let client = Client::from_conf(s3_config_builder.build());
 
         Ok(Self { client })
+    }
+
+    /// Create an empty folder marker in S3
+    pub async fn create_folder(&self, bucket: &str, key: &str) -> Result<(), String> {
+        let folder_key = if key.ends_with('/') { key.to_string() } else { format!("{}/", key) };
+
+        self.client.put_object()
+            .bucket(bucket)
+            .key(&folder_key)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    /// Delete an object from S3
+    pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), String> {
+        self.client.delete_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    /// Upload a file to S3
+    pub async fn upload_file(
+        &self,
+        bucket: &str,
+        key: &str,
+        file_path: &str,
+        _progress_callback: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    ) -> Result<(), String> {
+        let body = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| format!("Failed to read file: {}", e))?;
+
+        self.client.put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(body.into())
+            .send()
+            .await
+            .map_err(|e| format!("Failed to upload: {}", e))?;
+
+        Ok(())
     }
 }

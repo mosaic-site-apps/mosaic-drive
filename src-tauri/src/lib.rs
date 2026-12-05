@@ -2,6 +2,7 @@
 mod s3_client;
 mod commands;
 mod cache;
+mod sync;
 
 use tokio::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -40,9 +41,12 @@ pub fn run() {
         .manage(commands::AppState {
             client: Mutex::new(None),
             cancel_upload: AtomicBool::new(false),
+            sync_engine: sync::SyncEngine::new(),
         })
         .invoke_handler(tauri::generate_handler![
             commands::connect,
+            commands::sign_out,
+            commands::has_active_uploads,
             commands::list_buckets,
             commands::list_objects,
             commands::list_objects_cached,
@@ -62,6 +66,20 @@ pub fn run() {
             commands::rename_object,
             commands::get_storage_stats,
             commands::get_presigned_url,
+            // Sync folder commands
+            commands::get_sync_folders,
+            commands::add_sync_folder,
+            commands::remove_sync_folder,
+            commands::sync_folder_now,
+            commands::pause_sync,
+            commands::resume_sync,
+            commands::start_sync_engine,
+            commands::stop_sync_engine,
+            commands::process_sync_queue,
+            commands::get_stored_credentials,
+            commands::store_credentials_to_keychain,
+            commands::clear_stored_credentials,
+            commands::connect_with_keychain,
             commands::search_bucket
         ])
         .run(tauri::generate_context!())

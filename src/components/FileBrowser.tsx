@@ -29,7 +29,11 @@ import {
     Trash,
     List,
     Columns,
-    FileText
+    FileText,
+    RefreshCw,
+    FolderSync,
+    Link,
+    LogOut
 } from "lucide-react";
 
 interface FileObject {
@@ -83,6 +87,24 @@ interface StorageStats {
     object_count: number;
 }
 
+interface SyncFolder {
+    id: number;
+    local_path: string;
+    folder_name: string;
+    enabled: boolean;
+    last_sync: number | null;
+    created_at: number;
+}
+
+interface SyncStatus {
+    folder_id: number;
+    status: 'idle' | 'syncing' | 'error';
+    message: string | null;
+    files_synced: number;
+    files_total: number;
+    current_file: string | null;
+}
+
 interface CacheStatus {
     is_fresh: boolean;
     last_sync: number | null;
@@ -101,6 +123,7 @@ const RETRY_DELAY_MS = 2000; // 2 seconds base delay
 
 interface FileBrowserProps {
     initialBucket: string;
+    onSignOut?: () => void;
 }
 
 // Column View Component for Finder-style multi-column navigation
@@ -441,7 +464,7 @@ function ColumnView({ bucket, initialPath, isTrashView, isDragOver, onNavigate, 
     );
 }
 
-export function FileBrowser({ initialBucket }: FileBrowserProps) {
+export function FileBrowser({ initialBucket, onSignOut }: FileBrowserProps) {
     const [rootFolders, setRootFolders] = useState<string[]>([]);
     const [currentPath, setCurrentPath] = useState<string>("");
     const [files, setFiles] = useState<FileObject[]>([]);
@@ -568,6 +591,12 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
     const [isTrashView, setIsTrashView] = useState(false);
     const [trashCount, setTrashCount] = useState(0);
 
+    // Sync Folders State
+    const [syncFolders, setSyncFolders] = useState<SyncFolder[]>([]);
+    const [syncStatus, setSyncStatus] = useState<Record<number, SyncStatus>>({});
+    const [addingSyncFolder, setAddingSyncFolder] = useState(false);
+    const [syncContextMenu, setSyncContextMenu] = useState<{ folder: SyncFolder; x: number; y: number } | null>(null);
+
     // New Folder Dialog State
     const [showNewFolderDialog, setShowNewFolderDialog] = useState(false);
     const [newFolderName, setNewFolderName] = useState("");
@@ -599,6 +628,10 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
     type SortOrder = 'asc' | 'desc';
     const [sortField, setSortField] = useState<SortField>('name');
     const [sortOrder, setSortOrder] = useState<SortOrder>('asc');
+
+    // Sign Out State
+    const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
+    const [signingOut, setSigningOut] = useState(false);
 
     const handleSort = (field: SortField) => {
         if (sortField === field) {
@@ -804,6 +837,41 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
     useEffect(() => {
         loadRootFolders(true); // Auto-select default folder on initial load
         loadTrashCount();
+    }, []);
+
+    // Load sync folders and start sync engine
+    useEffect(() => {
+        const loadSyncFolders = async () => {
+            try {
+                const folders = await invoke<SyncFolder[]>("get_sync_folders");
+                setSyncFolders(folders);
+
+                // Start the sync engine with the bucket
+                if (initialBucket) {
+                    await invoke("start_sync_engine", { bucket: initialBucket });
+                }
+            } catch (err) {
+                console.error("Failed to load sync folders:", err);
+            }
+        };
+        loadSyncFolders();
+
+        // Cleanup: stop sync engine on unmount
+        return () => {
+            invoke("stop_sync_engine").catch(console.error);
+        };
+    }, [initialBucket]);
+
+    // Listen for sync status updates
+    useEffect(() => {
+        const unlisten = listen<SyncStatus>("sync-status", (event) => {
+            const status = event.payload;
+            setSyncStatus(prev => ({
+                ...prev,
+                [status.folder_id]: status
+            }));
+        });
+        return () => { unlisten.then(f => f()); };
     }, []);
 
     // Sync bucket - only when not in trash view
@@ -1500,6 +1568,89 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
         }
     };
 
+    // Sync folder handlers
+    const handleAddSyncFolder = async () => {
+        try {
+            setAddingSyncFolder(true);
+            // Open folder picker
+            const selected = await open({
+                directory: true,
+                multiple: false,
+                title: "Select folder to sync"
+            });
+
+            if (!selected) {
+                setAddingSyncFolder(false);
+                return;
+            }
+
+            // Get folder name from path
+            const pathParts = (selected as string).split('/');
+            const folderName = pathParts[pathParts.length - 1] || pathParts[pathParts.length - 2];
+
+            // Add sync folder
+            const newFolder = await invoke<SyncFolder>("add_sync_folder", {
+                localPath: selected,
+                folderName: folderName
+            });
+
+            setSyncFolders(prev => [...prev, newFolder]);
+            setSuccessMessage(`Added sync folder: ${folderName}`);
+        } catch (err: any) {
+            setError("Failed to add sync folder: " + err.toString());
+        } finally {
+            setAddingSyncFolder(false);
+        }
+    };
+
+    const handleRemoveSyncFolder = async (folderId: number, folderName: string) => {
+        if (!confirm(`Stop syncing "${folderName}"? Files in MDrive Cloud will remain.`)) return;
+
+        try {
+            await invoke("remove_sync_folder", { folderId });
+            setSyncFolders(prev => prev.filter(f => f.id !== folderId));
+            setSuccessMessage(`Removed sync folder: ${folderName}`);
+        } catch (err: any) {
+            setError("Failed to remove sync folder: " + err.toString());
+        }
+    };
+
+    const handleSyncNow = async (folderId: number) => {
+        try {
+            await invoke("sync_folder_now", { folderId });
+        } catch (err: any) {
+            setError("Sync failed: " + err.toString());
+        }
+    };
+
+    const handleToggleSyncPause = async (folder: SyncFolder) => {
+        try {
+            if (folder.enabled) {
+                await invoke("pause_sync", { folderId: folder.id });
+                setSyncFolders(prev => prev.map(f =>
+                    f.id === folder.id ? { ...f, enabled: false } : f
+                ));
+                setSuccessMessage(`Paused sync: ${folder.folder_name}`);
+            } else {
+                await invoke("resume_sync", { folderId: folder.id });
+                setSyncFolders(prev => prev.map(f =>
+                    f.id === folder.id ? { ...f, enabled: true } : f
+                ));
+                setSuccessMessage(`Resumed sync: ${folder.folder_name}`);
+            }
+        } catch (err: any) {
+            setError("Failed to toggle sync: " + err.toString());
+        }
+        setSyncContextMenu(null);
+    };
+
+    const navigateToSyncFolder = (folderName: string) => {
+        // Navigate to MDrive Cloud/<FolderName>/ in S3
+        const syncPath = `MDrive Cloud/${folderName}/`;
+        setIsTrashView(false);
+        setCurrentPath(syncPath);
+    };
+
     const handleEmptyTrash = async () => {
         if (trashCount === 0) return;
         if (!confirm(`Permanently delete ${trashCount} item${trashCount > 1 ? 's' : ''} from Trash? This cannot be undone.`)) return;
@@ -1526,6 +1677,36 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
         setIsTrashView(false);
         setCurrentPath("");
         loadFiles(initialBucket, "");
+    };
+
+    const handleSignOut = async () => {
+        const activeUploads = uploadQueue.filter(q => q.status === 'uploading' || q.status === 'pending');
+        
+        if (activeUploads.length > 0) {
+            setShowSignOutConfirm(true);
+            return;
+        }
+        
+        await performSignOut();
+    };
+
+    const performSignOut = async () => {
+        setSigningOut(true);
+        try {
+            await invoke("sign_out", { accessKey: initialBucket });
+            
+            localStorage.removeItem(UPLOAD_QUEUE_STORAGE_KEY);
+            
+            if (onSignOut) {
+                onSignOut();
+            }
+        } catch (err: any) {
+            console.error("Sign out failed:", err);
+            setError("Failed to sign out: " + err.toString());
+        } finally {
+            setSigningOut(false);
+            setShowSignOutConfirm(false);
+        }
     };
 
     const formatSize = (bytes: number) => {
@@ -1761,6 +1942,90 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
                         <Plus className="w-4 h-4" />
                         <span>Add Root Folder</span>
                     </button>
+
+                    {/* Synced Folders Section */}
+                    {syncFolders.length > 0 && (
+                        <>
+                            <div className="h-px bg-gray-200 my-3"></div>
+                            <div className="px-1 mb-2 flex items-center justify-between">
+                                <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
+                                    <FolderSync className="w-3 h-3" />
+                                    Synced
+                                </span>
+                            </div>
+                        </>
+                    )}
+
+                    {syncFolders.map((folder) => {
+                        const status = syncStatus[folder.id];
+                        const isSyncing = status?.status === 'syncing';
+                        const isPaused = !folder.enabled;
+                        const syncPath = `MDrive Cloud/${folder.folder_name}/`;
+                        const isActive = !isTrashView && currentPath === syncPath;
+
+                        return (
+                            <button
+                                key={folder.id}
+                                onClick={() => navigateToSyncFolder(folder.folder_name)}
+                                onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    setSyncContextMenu({ folder, x: e.clientX, y: e.clientY });
+                                }}
+                                className={cn(
+                                    "w-full text-left px-3 py-2 rounded-md flex items-center gap-3 text-[13px] font-medium transition-colors group",
+                                    isActive
+                                        ? "bg-blue-100/50 text-blue-600"
+                                        : "text-gray-600 hover:bg-gray-100 hover:text-gray-900",
+                                    isPaused && "opacity-50"
+                                )}
+                                title={`Local: ${folder.local_path}${isPaused ? ' (Paused)' : ''}`}
+                            >
+                                <div className="relative">
+                                    <Folder className={cn("w-4 h-4 fill-current", isActive ? "text-blue-500" : isPaused ? "text-gray-400" : "text-purple-400")} />
+                                    {isSyncing && (
+                                        <RefreshCw className="w-2.5 h-2.5 absolute -bottom-0.5 -right-0.5 text-green-500 animate-spin" />
+                                    )}
+                                    {isPaused && !isSyncing && (
+                                        <Pause className="w-2.5 h-2.5 absolute -bottom-0.5 -right-0.5 text-orange-500" />
+                                    )}
+                                </div>
+                                <span className="truncate flex-1">{folder.folder_name}</span>
+                                {isSyncing && (
+                                    <span className="text-[10px] text-green-600 font-normal">
+                                        {status.files_synced}/{status.files_total}
+                                    </span>
+                                )}
+                                {isPaused && !isSyncing && (
+                                    <span className="text-[10px] text-orange-500 font-normal">Paused</span>
+                                )}
+                                {!isPaused && !isSyncing && (
+                                    <button
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleSyncNow(folder.id);
+                                        }}
+                                        className="opacity-0 group-hover:opacity-100 p-1 hover:bg-gray-200 rounded transition-opacity"
+                                        title="Sync now"
+                                    >
+                                        <RefreshCw className="w-3 h-3 text-gray-500" />
+                                    </button>
+                                )}
+                            </button>
+                        );
+                    })}
+
+                    <button
+                        onClick={handleAddSyncFolder}
+                        disabled={addingSyncFolder}
+                        className="w-full text-left px-3 py-2 rounded-md flex items-center gap-3 text-[13px] font-medium text-gray-400 hover:text-gray-600 hover:bg-gray-50 transition-colors mt-1"
+                    >
+                        {addingSyncFolder ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                            <Plus className="w-4 h-4" />
+                        )}
+                        <span>Sync Local Folder</span>
+                    </button>
                 </div>
 
                 {/* Trash */}
@@ -1784,9 +2049,27 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
                     </button>
                 </div>
 
-                {/* Connection Status */}
-                <div className="p-4 border-t border-gray-200 bg-gray-50/50 text-xs text-gray-400">
-                    Connected to <span className="font-semibold text-gray-600">{initialBucket}</span>
+                {/* Connection Status & Sign Out */}
+                <div className="p-4 border-t border-gray-200 bg-gray-50/50">
+                    <div className="flex items-center justify-between">
+                        <div className="text-xs text-gray-400">
+                            Connected to <span className="font-semibold text-gray-600">{initialBucket}</span>
+                        </div>
+                        {onSignOut && (
+                            <button
+                                onClick={handleSignOut}
+                                disabled={signingOut}
+                                className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                title="Sign out"
+                            >
+                                {signingOut ? (
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                ) : (
+                                    <LogOut className="w-4 h-4" />
+                                )}
+                            </button>
+                        )}
+                    </div>
                 </div>
             </div>
 
@@ -2585,6 +2868,31 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
                                                 <Download className="w-4 h-4" />
                                                 {contextMenu.file.is_dir ? "Download as ZIP" : "Download"}
                                             </button>
+                                            {!contextMenu.file.is_dir && (
+                                                <button
+                                                    onClick={async () => {
+                                                        const file = contextMenu.file;
+                                                        setContextMenu(null);
+                                                        if (file) {
+                                                            try {
+                                                                const url = await invoke<string>("get_presigned_url", {
+                                                                    bucket: initialBucket,
+                                                                    key: file.key,
+                                                                });
+                                                                await navigator.clipboard.writeText(url);
+                                                                setSuccessMessage("Share link copied (expires in 15 minutes)");
+                                                                setTimeout(() => setSuccessMessage(null), 3000);
+                                                            } catch (err: any) {
+                                                                setError("Failed to copy share link: " + err.toString());
+                                                            }
+                                                        }
+                                                    }}
+                                                    className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-blue-50 hover:text-blue-600 flex items-center gap-2"
+                                                >
+                                                    <Link className="w-4 h-4" />
+                                                    Copy share link
+                                                </button>
+                                            )}
                                             <button
                                                 onClick={() => {
                                                     if (contextMenu.file) {
@@ -2599,6 +2907,60 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
                                             </button>
                                         </>
                                     )}
+                                </div>
+                            </>
+                        )}
+
+                        {/* Sync Folder Context Menu */}
+                        {syncContextMenu && (
+                            <>
+                                <div
+                                    className="fixed inset-0 z-40"
+                                    onClick={() => setSyncContextMenu(null)}
+                                />
+                                <div
+                                    className="fixed z-50 bg-white border border-gray-200 shadow-xl rounded-lg py-1 w-44"
+                                    style={{ top: syncContextMenu.y, left: syncContextMenu.x }}
+                                    onClick={(e) => e.stopPropagation()}
+                                >
+                                    <button
+                                        onClick={() => {
+                                            setSyncContextMenu(null);
+                                            handleSyncNow(syncContextMenu.folder.id);
+                                        }}
+                                        disabled={!syncContextMenu.folder.enabled || syncStatus[syncContextMenu.folder.id]?.status === 'syncing'}
+                                        className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-blue-50 hover:text-blue-600 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                                    >
+                                        <RefreshCw className={cn("w-4 h-4", syncStatus[syncContextMenu.folder.id]?.status === 'syncing' && "animate-spin")} />
+                                        {syncStatus[syncContextMenu.folder.id]?.status === 'syncing' ? 'Syncing...' : 'Sync Now'}
+                                    </button>
+                                    <button
+                                        onClick={() => handleToggleSyncPause(syncContextMenu.folder)}
+                                        className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-blue-50 hover:text-blue-600 flex items-center gap-2"
+                                    >
+                                        {syncContextMenu.folder.enabled ? (
+                                            <>
+                                                <Pause className="w-4 h-4" />
+                                                Pause Sync
+                                            </>
+                                        ) : (
+                                            <>
+                                                <Play className="w-4 h-4" />
+                                                Resume Sync
+                                            </>
+                                        )}
+                                    </button>
+                                    <div className="h-px bg-gray-200 my-1" />
+                                    <button
+                                        onClick={() => {
+                                            setSyncContextMenu(null);
+                                            handleRemoveSyncFolder(syncContextMenu.folder.id, syncContextMenu.folder.folder_name);
+                                        }}
+                                        className="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50 flex items-center gap-2"
+                                    >
+                                        <Trash2 className="w-4 h-4" />
+                                        Remove Sync
+                                    </button>
                                 </div>
                             </>
                         )}
@@ -2833,6 +3195,56 @@ export function FileBrowser({ initialBucket }: FileBrowserProps) {
                                 className="px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-100 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                                 Cancel
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Sign Out Confirmation Dialog */}
+            {showSignOutConfirm && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center">
+                    <div
+                        className="absolute inset-0 bg-black/20 backdrop-blur-sm"
+                        onClick={() => !signingOut && setShowSignOutConfirm(false)}
+                    />
+                    <div className="relative bg-white rounded-xl shadow-2xl p-6 w-96">
+                        <div className="flex items-center gap-3 mb-4">
+                            <div className="p-2 bg-orange-100 rounded-full">
+                                <Upload className="w-5 h-5 text-orange-600" />
+                            </div>
+                            <h3 className="text-lg font-semibold text-gray-900">Uploads in Progress</h3>
+                        </div>
+                        <p className="text-sm text-gray-600 mb-2">
+                            You have {uploadQueue.filter(q => q.status === 'uploading' || q.status === 'pending').length} upload{uploadQueue.filter(q => q.status === 'uploading' || q.status === 'pending').length !== 1 ? 's' : ''} in progress.
+                        </p>
+                        <p className="text-sm text-gray-500 mb-6">
+                            Signing out will cancel these uploads and clear your saved credentials. Are you sure?
+                        </p>
+                        <div className="flex justify-end gap-2">
+                            <button
+                                onClick={() => setShowSignOutConfirm(false)}
+                                disabled={signingOut}
+                                className="px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-100 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                onClick={performSignOut}
+                                disabled={signingOut}
+                                className="px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+                            >
+                                {signingOut ? (
+                                    <>
+                                        <Loader2 className="w-4 h-4 animate-spin" />
+                                        Signing out...
+                                    </>
+                                ) : (
+                                    <>
+                                        <LogOut className="w-4 h-4" />
+                                        Sign out anyway
+                                    </>
+                                )}
                             </button>
                         </div>
                     </div>

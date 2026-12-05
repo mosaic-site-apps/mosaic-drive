@@ -5,11 +5,14 @@ use std::time::Duration;
 use crate::s3_client::S3Client;
 use crate::cache::{self, CachedFileObject, ListResult, CacheStatus};
 use keyring::Entry;
-use serde::Serialize;
+use serde::{Serialize, Deserialize};
 use aws_sdk_s3::presigning::PresigningConfig;
 
+const KEYRING_SERVICE: &str = "mosaic-drive";
+const KEYRING_ENDPOINT_SUFFIX: &str = "_endpoint";
+
 // Security: Input validation for S3 bucket and key names
-fn validate_bucket_name(bucket: &str) -> Result<(), String> {
+pub fn validate_bucket_name(bucket: &str) -> Result<(), String> {
     if bucket.is_empty() {
         return Err("Bucket name cannot be empty".to_string());
     }
@@ -26,20 +29,129 @@ fn validate_bucket_name(bucket: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_s3_key(key: &str) -> Result<(), String> {
+pub fn validate_s3_key(key: &str) -> Result<(), String> {
     // S3 key max length is 1024 bytes
     if key.len() > 1024 {
         return Err("Key name too long (max 1024 characters)".to_string());
     }
-    // No null bytes allowed
-    if key.contains('\0') {
-        return Err("Key name contains invalid characters".to_string());
+    // No null bytes or other control characters allowed
+    if key.chars().any(|c| c.is_control()) {
+        return Err("Key name contains invalid control characters".to_string());
     }
     // Prevent directory traversal attempts in keys
-    if key.contains("..") {
-        return Err("Key name contains invalid path sequence".to_string());
+    if has_path_traversal(key) {
+        return Err("Key name contains invalid path traversal sequence".to_string());
+    }
+    // Reject absolute paths
+    if key.starts_with('/') || key.starts_with('\\') {
+        return Err("Key name cannot be an absolute path".to_string());
+    }
+    // Reject Windows drive letters (e.g., C:, D:)
+    if key.len() >= 2 && key.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) && key.chars().nth(1) == Some(':') {
+        return Err("Key name cannot contain drive letter".to_string());
     }
     Ok(())
+}
+
+fn has_path_traversal(path: &str) -> bool {
+    for component in path.split(|c| c == '/' || c == '\\') {
+        if component == ".." {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn sanitize_zip_entry_name(name: &str) -> Result<String, String> {
+    if name.is_empty() {
+        return Err("Empty entry name".to_string());
+    }
+    
+    let mut sanitized = name.to_string();
+    
+    // Replace backslashes with forward slashes for consistency
+    sanitized = sanitized.replace('\\', "/");
+    
+    // Remove any control characters
+    sanitized = sanitized.chars().filter(|c| !c.is_control()).collect();
+    
+    // Remove Windows drive letters (e.g., C:/)
+    if sanitized.len() >= 2 
+        && sanitized.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) 
+        && sanitized.chars().nth(1) == Some(':') 
+    {
+        sanitized = sanitized[2..].to_string();
+    }
+    
+    // Remove leading slashes
+    while sanitized.starts_with('/') {
+        sanitized = sanitized[1..].to_string();
+    }
+    
+    // Filter out ".." components and rebuild path
+    let components: Vec<&str> = sanitized
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".." && *c != ".")
+        .collect();
+    
+    if components.is_empty() {
+        return Err("Path resolves to empty after sanitization".to_string());
+    }
+    
+    // Check for path traversal in the result
+    if has_path_traversal(&components.join("/")) {
+        return Err("Path contains traversal sequence after sanitization".to_string());
+    }
+    
+    Ok(components.join("/"))
+}
+
+pub fn safe_join_path(base: &std::path::Path, relative: &str) -> Result<std::path::PathBuf, String> {
+    let sanitized = sanitize_zip_entry_name(relative)?;
+
+    // Canonicalize base to resolve symlinks, and build the result on it so the
+    // returned path is the one validated below (on macOS /var -> /private/var)
+    let canonical_base = base.canonicalize()
+        .map_err(|e| format!("Failed to canonicalize base path: {}", e))?;
+    let joined = canonical_base.join(&sanitized);
+    
+    // For the joined path, we need to handle that the file might not exist yet
+    // So we check that the parent is under base and the filename is safe
+    let parent = joined.parent().unwrap_or(&joined);
+    
+    // If parent exists, canonicalize and check
+    if parent.exists() {
+        let canonical_parent = parent.canonicalize()
+            .map_err(|e| format!("Failed to canonicalize parent path: {}", e))?;
+        
+        if !canonical_parent.starts_with(&canonical_base) {
+            return Err("Path escapes destination directory".to_string());
+        }
+    } else {
+        // Parent doesn't exist - verify that all components are safe
+        // Build path component by component and ensure we stay under base
+        let mut check_path = canonical_base.clone();
+        for component in std::path::Path::new(&sanitized).components() {
+            match component {
+                std::path::Component::Normal(name) => {
+                    check_path = check_path.join(name);
+                }
+                std::path::Component::ParentDir => {
+                    return Err("Path traversal attempt detected".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    
+    Ok(joined)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredCredentials {
+    pub access_key: String,
+    pub endpoint: String,
+    pub bucket: String,
 }
 
 pub struct AppState {
@@ -96,11 +208,127 @@ pub async fn connect(
 
     *state.client.lock().await = Some(client);
 
-    // Save to keyring
-    let _ = Entry::new("mosaic-drive", &access_key)
-        .and_then(|e| e.set_password(&secret_key));
+    // Save credentials to system keychain
+    // Store secret key
+    if let Err(e) = Entry::new(KEYRING_SERVICE, &access_key)
+        .and_then(|e| e.set_password(&secret_key))
+    {
+        println!("Warning: Failed to store secret key in keychain: {:?}", e);
+    }
+    
+    // Store endpoint associated with this access key
+    let endpoint_key = format!("{}{}", access_key, KEYRING_ENDPOINT_SUFFIX);
+    if let Err(e) = Entry::new(KEYRING_SERVICE, &endpoint_key)
+        .and_then(|e| e.set_password(&endpoint))
+    {
+        println!("Warning: Failed to store endpoint in keychain: {:?}", e);
+    }
     
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_stored_credentials(access_key: String) -> Result<Option<StoredCredentials>, String> {
+    // Verify secret key exists in keychain (we don't return it for security)
+    let secret_exists = Entry::new(KEYRING_SERVICE, &access_key)
+        .and_then(|e| e.get_password())
+        .is_ok();
+    
+    if !secret_exists {
+        return Ok(None);
+    }
+    
+    // Retrieve endpoint from keychain
+    let endpoint_key = format!("{}{}", access_key, KEYRING_ENDPOINT_SUFFIX);
+    let endpoint = Entry::new(KEYRING_SERVICE, &endpoint_key)
+        .and_then(|e| e.get_password())
+        .unwrap_or_else(|_| "https://s3.mosaic.site".to_string()); // Default endpoint
+    
+    Ok(Some(StoredCredentials {
+        access_key: access_key.clone(),
+        endpoint,
+        bucket: access_key, // bucket = username convention
+    }))
+}
+
+#[tauri::command]
+pub async fn store_credentials_to_keychain(
+    access_key: String,
+    secret_key: String,
+    endpoint: String,
+) -> Result<(), String> {
+    // Store secret key
+    Entry::new(KEYRING_SERVICE, &access_key)
+        .and_then(|e| e.set_password(&secret_key))
+        .map_err(|e| format!("Failed to store secret key: {:?}", e))?;
+    
+    // Store endpoint
+    let endpoint_key = format!("{}{}", access_key, KEYRING_ENDPOINT_SUFFIX);
+    Entry::new(KEYRING_SERVICE, &endpoint_key)
+        .and_then(|e| e.set_password(&endpoint))
+        .map_err(|e| format!("Failed to store endpoint: {:?}", e))?;
+    
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_stored_credentials(access_key: String) -> Result<(), String> {
+    // Delete secret key
+    let _ = Entry::new(KEYRING_SERVICE, &access_key)
+        .and_then(|e| e.delete_credential());
+    
+    // Delete endpoint
+    let endpoint_key = format!("{}{}", access_key, KEYRING_ENDPOINT_SUFFIX);
+    let _ = Entry::new(KEYRING_SERVICE, &endpoint_key)
+        .and_then(|e| e.delete_credential());
+    
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn connect_with_keychain(
+    access_key: String,
+    state: State<'_, AppState>,
+) -> Result<StoredCredentials, String> {
+    // Retrieve secret key from keychain
+    let secret_key = Entry::new(KEYRING_SERVICE, &access_key)
+        .and_then(|e| e.get_password())
+        .map_err(|e| format!("No stored credentials found: {:?}", e))?;
+    
+    // Retrieve endpoint from keychain
+    let endpoint_key = format!("{}{}", access_key, KEYRING_ENDPOINT_SUFFIX);
+    let endpoint = Entry::new(KEYRING_SERVICE, &endpoint_key)
+        .and_then(|e| e.get_password())
+        .unwrap_or_else(|_| "https://s3.mosaic.site".to_string());
+    
+    // Create S3 client
+    let client = S3Client::new(access_key.clone(), secret_key, endpoint.clone(), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    
+    // Verify credentials by attempting to access the user's bucket
+    let verify_result = client.client.list_objects_v2()
+        .bucket(&access_key)
+        .max_keys(1)
+        .send()
+        .await;
+
+    if let Err(e) = verify_result {
+        let err_str = e.to_string();
+        if err_str.contains("403") || err_str.contains("Forbidden") || 
+           err_str.contains("InvalidAccessKeyId") || err_str.contains("SignatureDoesNotMatch") {
+            return Err("Invalid Credentials".to_string());
+        }
+        return Err(format!("Connection Failed: {}", err_str));
+    }
+
+    *state.client.lock().await = Some(client);
+    
+    Ok(StoredCredentials {
+        access_key: access_key.clone(),
+        endpoint,
+        bucket: access_key,
+    })
 }
 
 #[tauri::command]
@@ -1049,10 +1277,17 @@ pub async fn download_file(
     app: AppHandle,
     state: State<'_, AppState>
 ) -> Result<String, String> {
+    // Security: Validate inputs
+    validate_bucket_name(&bucket)?;
+    validate_s3_key(&key)?;
+    
     let guard = state.client.lock().await;
     let client = guard.as_ref().ok_or("Not connected")?;
 
-    let file_name = key.split('/').last().ok_or("Invalid key")?;
+    // Sanitize filename derived from S3 key
+    let raw_file_name = key.split('/').last().ok_or("Invalid key")?;
+    let file_name = sanitize_zip_entry_name(raw_file_name)
+        .map_err(|e| format!("Invalid filename: {}", e))?;
 
     // Use provided save_path or default to Downloads with auto-increment
     let final_path = if let Some(path) = save_path {
@@ -1081,15 +1316,15 @@ pub async fn download_file(
         let download_dir = app.path().download_dir().map_err(|e| e.to_string())?;
 
         // Find unique filename if file already exists
-        let base_path = download_dir.join(file_name);
+        let base_path = download_dir.join(&file_name);
         if !base_path.exists() {
             base_path
         } else {
-            let stem = std::path::Path::new(file_name)
+            let stem = std::path::Path::new(&file_name)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or(file_name);
-            let extension = std::path::Path::new(file_name)
+                .unwrap_or(&file_name);
+            let extension = std::path::Path::new(&file_name)
                 .extension()
                 .and_then(|s| s.to_str());
 
@@ -1133,11 +1368,17 @@ pub async fn download_folder(
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
+    // Security: Validate inputs
+    validate_bucket_name(&bucket)?;
+    validate_s3_key(&prefix)?;
+    
     let guard = state.client.lock().await;
     let client = guard.as_ref().ok_or("Not connected")?;
 
-    // Get folder name for zip file
-    let folder_name = prefix.trim_end_matches('/').split('/').last().ok_or("Invalid prefix")?;
+    // Get folder name for zip file and sanitize it
+    let raw_folder_name = prefix.trim_end_matches('/').split('/').last().ok_or("Invalid prefix")?;
+    let folder_name = sanitize_zip_entry_name(raw_folder_name)
+        .unwrap_or_else(|_| "download".to_string());
 
     // Use provided save_path or default to Downloads with auto-increment
     let zip_path = if let Some(path) = save_path {
@@ -1230,6 +1471,15 @@ pub async fn download_folder(
             continue;
         }
 
+        // Security: Sanitize the zip entry name to prevent path traversal
+        let safe_entry_name = match sanitize_zip_entry_name(relative_path) {
+            Ok(name) => name,
+            Err(e) => {
+                println!("Warning: Skipping unsafe path '{}': {}", relative_path, e);
+                continue;
+            }
+        };
+
         // Download the file
         let resp = client.client.get_object()
             .bucket(&bucket)
@@ -1240,8 +1490,8 @@ pub async fn download_folder(
 
         let data = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
 
-        // Add to zip
-        zip.start_file(relative_path, options).map_err(|e| e.to_string())?;
+        // Add to zip with sanitized name
+        zip.start_file(&safe_entry_name, options).map_err(|e| e.to_string())?;
         zip.write_all(&data).map_err(|e| e.to_string())?;
     }
 
@@ -1261,6 +1511,12 @@ pub async fn download_files_as_zip(
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
+    // Security: Validate inputs
+    validate_bucket_name(&bucket)?;
+    for key in &keys {
+        validate_s3_key(key)?;
+    }
+    
     let guard = state.client.lock().await;
     let client = guard.as_ref().ok_or("Not connected")?;
 
@@ -1290,14 +1546,23 @@ pub async fn download_files_as_zip(
     let total_files = keys.len();
 
     // First pass: get total size of all files
-    let mut file_sizes: Vec<(String, String, u64)> = Vec::new(); // (key, filename, size)
+    let mut file_sizes: Vec<(String, String, u64)> = Vec::new(); // (key, sanitized_filename, size)
     let mut total_bytes: u64 = 0;
 
     for key in &keys {
-        let file_name = key.split('/').last().unwrap_or(key).to_string();
-        if file_name.is_empty() {
+        let raw_file_name = key.split('/').last().unwrap_or(key);
+        if raw_file_name.is_empty() {
             continue;
         }
+        
+        // Security: Sanitize filename for zip entry
+        let file_name = match sanitize_zip_entry_name(raw_file_name) {
+            Ok(name) => name,
+            Err(e) => {
+                println!("Warning: Skipping file with unsafe name '{}': {}", key, e);
+                continue;
+            }
+        };
 
         // Get file size using head_object
         let head_resp = client.client.head_object()
@@ -1387,6 +1652,12 @@ pub async fn download_files_to_folder(
     app: AppHandle,
     state: State<'_, AppState>
 ) -> Result<String, String> {
+    // Security: Validate inputs
+    validate_bucket_name(&bucket)?;
+    for key in &keys {
+        validate_s3_key(key)?;
+    }
+    
     let guard = state.client.lock().await;
     let client = guard.as_ref().ok_or("Not connected")?;
 
@@ -1412,14 +1683,23 @@ pub async fn download_files_to_folder(
     let total_files = keys.len();
 
     // First pass: get total size of all files
-    let mut file_info: Vec<(String, String, u64)> = Vec::new(); // (key, filename, size)
+    let mut file_info: Vec<(String, String, u64)> = Vec::new(); // (key, sanitized_filename, size)
     let mut total_bytes: u64 = 0;
 
     for key in &keys {
-        let file_name = key.split('/').last().unwrap_or(key).to_string();
-        if file_name.is_empty() {
+        let raw_file_name = key.split('/').last().unwrap_or(key);
+        if raw_file_name.is_empty() {
             continue;
         }
+        
+        // Security: Sanitize filename to prevent path traversal
+        let file_name = match sanitize_zip_entry_name(raw_file_name) {
+            Ok(name) => name,
+            Err(e) => {
+                println!("Warning: Skipping file with unsafe name '{}': {}", key, e);
+                continue;
+            }
+        };
 
         // Get file size using head_object
         let head_resp = client.client.head_object()
@@ -1515,8 +1795,14 @@ pub async fn download_files_to_folder(
 
         let data = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
 
+        // Security: Use safe_join_path to prevent directory traversal
+        let base_save_path = safe_join_path(&canonical_folder, file_name)
+            .map_err(|e| format!("Invalid file path: {}", e))?;
+        
         // Get unique path (auto-increment if exists)
-        let save_path = get_unique_path(&folder, file_name);
+        let save_path = get_unique_path(&canonical_folder, &base_save_path.file_name()
+            .ok_or("Invalid filename")?
+            .to_string_lossy());
 
         // Write to file
         tokio::fs::write(&save_path, data).await.map_err(|e| e.to_string())?;
@@ -1836,4 +2122,308 @@ pub async fn get_presigned_url(
         .map_err(|e| e.to_string())?;
 
     Ok(presigned_request.uri().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ==================== Bucket Name Validation Tests ====================
+    
+    #[test]
+    fn test_validate_bucket_name_valid() {
+        assert!(validate_bucket_name("my-bucket").is_ok());
+        assert!(validate_bucket_name("my.bucket.name").is_ok());
+        assert!(validate_bucket_name("bucket123").is_ok());
+        assert!(validate_bucket_name("123bucket").is_ok());
+        assert!(validate_bucket_name("a-b").is_ok());
+        assert!(validate_bucket_name("abc").is_ok()); // minimum 3 chars
+    }
+
+    #[test]
+    fn test_validate_bucket_name_empty() {
+        assert!(validate_bucket_name("").is_err());
+    }
+
+    #[test]
+    fn test_validate_bucket_name_too_short() {
+        assert!(validate_bucket_name("ab").is_err());
+    }
+
+    #[test]
+    fn test_validate_bucket_name_too_long() {
+        let long_name = "a".repeat(64);
+        assert!(validate_bucket_name(&long_name).is_err());
+    }
+
+    #[test]
+    fn test_validate_bucket_name_invalid_chars() {
+        assert!(validate_bucket_name("My-Bucket").is_err()); // uppercase
+        assert!(validate_bucket_name("my_bucket").is_err()); // underscore
+        assert!(validate_bucket_name("my bucket").is_err()); // space
+        assert!(validate_bucket_name("my/bucket").is_err()); // slash
+        assert!(validate_bucket_name("my\\bucket").is_err()); // backslash
+    }
+
+    #[test]
+    fn test_validate_bucket_name_hyphen_edges() {
+        assert!(validate_bucket_name("-mybucket").is_err());
+        assert!(validate_bucket_name("mybucket-").is_err());
+    }
+
+    // ==================== S3 Key Validation Tests ====================
+
+    #[test]
+    fn test_validate_s3_key_valid() {
+        assert!(validate_s3_key("folder/file.txt").is_ok());
+        assert!(validate_s3_key("path/to/deep/file.pdf").is_ok());
+        assert!(validate_s3_key("simple.txt").is_ok());
+        assert!(validate_s3_key("folder/").is_ok());
+        assert!(validate_s3_key("file with spaces.txt").is_ok());
+        assert!(validate_s3_key("file-with-dashes.txt").is_ok());
+        assert!(validate_s3_key("file_with_underscores.txt").is_ok());
+    }
+
+    #[test]
+    fn test_validate_s3_key_too_long() {
+        let long_key = "a".repeat(1025);
+        assert!(validate_s3_key(&long_key).is_err());
+    }
+
+    #[test]
+    fn test_validate_s3_key_null_byte() {
+        assert!(validate_s3_key("file\0name.txt").is_err());
+    }
+
+    #[test]
+    fn test_validate_s3_key_control_chars() {
+        assert!(validate_s3_key("file\x01name.txt").is_err());
+        assert!(validate_s3_key("file\tname.txt").is_err()); // tab
+        assert!(validate_s3_key("file\nname.txt").is_err()); // newline
+        assert!(validate_s3_key("file\rname.txt").is_err()); // carriage return
+    }
+
+    #[test]
+    fn test_validate_s3_key_path_traversal() {
+        assert!(validate_s3_key("../secret.txt").is_err());
+        assert!(validate_s3_key("folder/../secret.txt").is_err());
+        assert!(validate_s3_key("folder/../../etc/passwd").is_err());
+        assert!(validate_s3_key("..\\secret.txt").is_err());
+        assert!(validate_s3_key("folder\\..\\secret.txt").is_err());
+    }
+
+    #[test]
+    fn test_validate_s3_key_absolute_path() {
+        assert!(validate_s3_key("/etc/passwd").is_err());
+        assert!(validate_s3_key("\\Windows\\System32").is_err());
+    }
+
+    #[test]
+    fn test_validate_s3_key_drive_letter() {
+        assert!(validate_s3_key("C:\\Windows\\file.txt").is_err());
+        assert!(validate_s3_key("D:/data/file.txt").is_err());
+        assert!(validate_s3_key("c:\\secret.txt").is_err());
+    }
+
+    // ==================== has_path_traversal Tests ====================
+
+    #[test]
+    fn test_has_path_traversal() {
+        assert!(has_path_traversal(".."));
+        assert!(has_path_traversal("../"));
+        assert!(has_path_traversal("folder/.."));
+        assert!(has_path_traversal("folder/../other"));
+        assert!(has_path_traversal("..\\"));
+        assert!(has_path_traversal("folder\\..\\other"));
+        
+        // These should NOT be detected as traversal
+        assert!(!has_path_traversal("..."));
+        assert!(!has_path_traversal("..file"));
+        assert!(!has_path_traversal("file..txt"));
+        assert!(!has_path_traversal("folder/file"));
+    }
+
+    // ==================== Zip Entry Name Sanitization Tests ====================
+
+    #[test]
+    fn test_sanitize_zip_entry_valid() {
+        assert_eq!(sanitize_zip_entry_name("file.txt").unwrap(), "file.txt");
+        assert_eq!(sanitize_zip_entry_name("folder/file.txt").unwrap(), "folder/file.txt");
+        assert_eq!(sanitize_zip_entry_name("path/to/file.txt").unwrap(), "path/to/file.txt");
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_empty() {
+        assert!(sanitize_zip_entry_name("").is_err());
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_backslash_to_slash() {
+        assert_eq!(sanitize_zip_entry_name("folder\\file.txt").unwrap(), "folder/file.txt");
+        assert_eq!(sanitize_zip_entry_name("path\\to\\file.txt").unwrap(), "path/to/file.txt");
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_removes_leading_slash() {
+        assert_eq!(sanitize_zip_entry_name("/file.txt").unwrap(), "file.txt");
+        assert_eq!(sanitize_zip_entry_name("//file.txt").unwrap(), "file.txt");
+        assert_eq!(sanitize_zip_entry_name("/path/to/file.txt").unwrap(), "path/to/file.txt");
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_removes_drive_letter() {
+        assert_eq!(sanitize_zip_entry_name("C:\\file.txt").unwrap(), "file.txt");
+        assert_eq!(sanitize_zip_entry_name("D:/path/file.txt").unwrap(), "path/file.txt");
+        assert_eq!(sanitize_zip_entry_name("c:/data/file.txt").unwrap(), "data/file.txt");
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_removes_traversal() {
+        assert_eq!(sanitize_zip_entry_name("../file.txt").unwrap(), "file.txt");
+        assert_eq!(sanitize_zip_entry_name("folder/../file.txt").unwrap(), "folder/file.txt");
+        assert_eq!(sanitize_zip_entry_name("../../etc/passwd").unwrap(), "etc/passwd");
+        assert_eq!(sanitize_zip_entry_name("folder/../../evil.txt").unwrap(), "folder/evil.txt");
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_removes_dot_components() {
+        assert_eq!(sanitize_zip_entry_name("./file.txt").unwrap(), "file.txt");
+        assert_eq!(sanitize_zip_entry_name("folder/./file.txt").unwrap(), "folder/file.txt");
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_removes_control_chars() {
+        assert_eq!(sanitize_zip_entry_name("file\x00name.txt").unwrap(), "filename.txt");
+        assert_eq!(sanitize_zip_entry_name("file\tname.txt").unwrap(), "filename.txt");
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_complex_attack() {
+        // Complex attack patterns that should be neutralized
+        assert_eq!(sanitize_zip_entry_name("C:\\..\\..\\Windows\\System32\\config\\SAM").unwrap(), 
+                   "Windows/System32/config/SAM");
+        assert_eq!(sanitize_zip_entry_name("/etc/../../../etc/shadow").unwrap(), 
+                   "etc/etc/shadow");
+        assert_eq!(sanitize_zip_entry_name("..\\..\\..\\..\\etc\\passwd").unwrap(), 
+                   "etc/passwd");
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_resolves_to_empty() {
+        assert!(sanitize_zip_entry_name("../..").is_err());
+        assert!(sanitize_zip_entry_name("././").is_err());
+    }
+
+    // ==================== Safe Path Join Tests ====================
+
+    #[test]
+    fn test_safe_join_path_valid() {
+        let temp_dir = std::env::temp_dir();
+        
+        let result = safe_join_path(&temp_dir, "file.txt");
+        assert!(result.is_ok());
+        
+        let result = safe_join_path(&temp_dir, "folder/file.txt");
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_safe_join_path_traversal_neutralized() {
+        let temp_dir = std::env::temp_dir();
+        let canonical_temp = temp_dir.canonicalize().unwrap();
+        
+        // Traversal attempts are sanitized (.. components removed)
+        // Result should be safe and within temp_dir
+        let result = safe_join_path(&temp_dir, "../file.txt");
+        assert!(result.is_ok());
+        let path = result.unwrap();
+        // The ".." was removed, so path should be temp_dir/file.txt
+        assert!(path.starts_with(&canonical_temp), "Path should be under temp dir");
+        
+        let result = safe_join_path(&temp_dir, "folder/../../file.txt");
+        assert!(result.is_ok());
+        let path = result.unwrap();
+        // Both ".." were removed along with "folder", result is temp_dir/folder/file.txt
+        assert!(path.starts_with(&canonical_temp), "Path should be under temp dir");
+    }
+
+    #[test]
+    fn test_safe_join_path_absolute_blocked() {
+        let temp_dir = std::env::temp_dir();
+        
+        let result = safe_join_path(&temp_dir, "/etc/passwd");
+        assert!(result.is_ok()); // sanitize_zip_entry_name removes leading slash
+        
+        // But the resulting path should be under temp_dir
+        let path = result.unwrap();
+        assert!(path.starts_with(&temp_dir.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn test_safe_join_path_drive_letter_blocked() {
+        let temp_dir = std::env::temp_dir();
+        
+        // Drive letters get stripped by sanitization
+        let result = safe_join_path(&temp_dir, "C:\\Windows\\System32\\file.txt");
+        assert!(result.is_ok());
+        
+        // The result should be under temp_dir
+        let path = result.unwrap();
+        assert!(path.starts_with(&temp_dir.canonicalize().unwrap()));
+    }
+
+    // ==================== Integration-style Tests ====================
+
+    #[test]
+    fn test_malicious_key_patterns() {
+        // Various attack patterns that should be rejected by validate_s3_key
+        let malicious_keys = vec![
+            "../../../etc/passwd",
+            "..\\..\\..\\Windows\\System32\\config\\SAM",
+            "/etc/shadow",
+            "\\Windows\\System32",
+            "C:\\Windows\\System32\\config\\SAM",
+            "file\x00.txt",
+            "folder/../../../secret.key",
+            "\x00\x01\x02",
+        ];
+
+        for key in malicious_keys {
+            assert!(validate_s3_key(key).is_err(), "Key should be rejected: {}", key);
+        }
+    }
+
+    #[test]
+    fn test_legitimate_key_patterns() {
+        // Legitimate keys that should be accepted
+        let legitimate_keys = vec![
+            "documents/report.pdf",
+            "photos/vacation/IMG_001.jpg",
+            "backup-2024-01-15/data.tar.gz",
+            "project.name.with.dots/file.txt",
+            "folder with spaces/file name.txt",
+            "UPPERCASE_folder/MixedCase.TXT",
+        ];
+
+        for key in legitimate_keys {
+            assert!(validate_s3_key(key).is_ok(), "Key should be accepted: {}", key);
+        }
+    }
+
+    #[test]
+    fn test_zip_traversal_attack_neutralized() {
+        // These are the specific attack patterns mentioned in the security review
+        let attacks = vec![
+            ("folder/../../evil.txt", "folder/evil.txt"),
+            ("/etc/x", "etc/x"),
+            ("C:\\x", "x"),
+            ("..\\..\\Windows\\cmd.exe", "Windows/cmd.exe"),
+        ];
+
+        for (input, expected) in attacks {
+            let result = sanitize_zip_entry_name(input);
+            assert!(result.is_ok(), "Should sanitize: {}", input);
+            assert_eq!(result.unwrap(), expected, "Unexpected result for: {}", input);
+        }
+    }
 }

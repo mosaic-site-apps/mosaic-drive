@@ -61,7 +61,11 @@ pub fn run() {
             commands::move_files,
             commands::rename_object,
             commands::get_storage_stats,
-            commands::get_presigned_url
+            commands::get_presigned_url,
+            commands::get_stored_credentials,
+            commands::store_credentials_to_keychain,
+            commands::clear_stored_credentials,
+            commands::connect_with_keychain
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

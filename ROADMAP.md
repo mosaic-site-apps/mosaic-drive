@@ -23,21 +23,27 @@
 - [x] Search functionality (filter/find files)
 - [x] Auto-updater (via GitHub Releases)
 
-## v0.3.0 (Current) - Released
+## v0.3.0 - Released
 - [x] File preview in column view (images, PDFs, video, audio + type icons)
 - [x] File/folder renaming
 - [x] Context menu "Move to..." action (select destination folder)
 
-## v0.4.0 - Finder Integration
+## v0.4.0 (Current) - Released
+- [x] Security fixes (Keychain-only credentials, download validation, zip path traversal)
+- [x] Copy share link
+- [x] Sign out
+- [x] Bucket-wide search
+- [x] Sync folders (experimental, to be redesigned: see Drive vs Backup)
+
+## v0.5.0 - Finder Integration
 - [ ] File Provider Extension (macOS native cloud storage API)
 - [ ] Mosaic Drive appears in Finder sidebar
 - [ ] On-demand file access (download when opened, saves disk space)
 - [ ] Cloud status badges (downloaded, cloud-only, syncing)
 - [ ] Settings toggle to enable/disable Finder integration
 - [ ] Automatic cleanup of cached files (configurable)
-- [ ] Sync other local directories to Mosaic Drive (selective folder backup)
 
-## v0.5.0 - AI Assistant
+## v0.6.0 - AI Assistant
 - [ ] "Chat" button in sidebar (above Trash) with AI sparkle icon
 - [ ] Chat interface replaces file area when clicked
 - [ ] LLM-powered file search ("find my tax documents from 2024")
